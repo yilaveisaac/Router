@@ -1,8 +1,10 @@
 import os
+import time
 import logging
 from functools import lru_cache
 
 import requests
+from django.core.cache import cache
 from geopy.distance import geodesic
 from geopy.geocoders import Nominatim
 
@@ -21,30 +23,69 @@ OSRM_BASE_URL = os.environ.get("OSRM_BASE_URL", "https://router.project-osrm.org
 SNAP_WARNING_M = 500
 
 
-@lru_cache(maxsize=256)
+class ServiceBusy(Exception):
+    """The geocoding service is busy; the caller should tell the user to retry shortly."""
+
+
+def _nominatim_wait(max_wait=8.0):
+    """
+    Nominatim's public service allows about 1 request per second. Take a one-second
+    slot from the shared Django cache before every real network call, and wait
+    (up to max_wait seconds) if another request already holds it.
+
+    Note: this only coordinates across gunicorn workers if your CACHES backend is
+    shared between processes (Redis, file-based or database cache). The default
+    in-memory cache is per process.
+    """
+    deadline = time.monotonic() + max_wait
+    while not cache.add("nominatim-slot", 1, timeout=1):
+        if time.monotonic() > deadline:
+            raise ServiceBusy("The location service is busy. Please try again in a moment.")
+        time.sleep(0.1)
+
+
 def geocode(location):
-    """Return (lon, lat, matched_address) for a free-text place name."""
-    result = _geolocator.geocode(location, timeout=10)
+    """Return (lon, lat, matched_address). Lookups are cached by normalised text."""
+    return _geocode_cached(" ".join(location.casefold().split()))
+
+
+@lru_cache(maxsize=512)
+def _geocode_cached(normalised_location):
+    # Failures raise, and lru_cache does not cache exceptions, so a bad lookup is retried next time.
+    _nominatim_wait()
+    result = _geolocator.geocode(normalised_location, timeout=10)
     if not result:
-        raise ValueError(f"Could not find location: {location}")
+        raise ValueError(f"Could not find location: {normalised_location}")
     return (result.longitude, result.latitude, result.address)
 
 
-@lru_cache(maxsize=256)
 def reverse_geocode(lat, lon):
-    """Best-effort short, readable label for coordinates (e.g. the user's GPS fix)."""
+    """
+    Short, readable label for coordinates, or None if it can't be worked out.
+    ServiceBusy is passed through so the caller can answer 503.
+    Failures are NOT cached (previously a single failure was cached as the answer).
+    """
     try:
-        result = _geolocator.reverse((lat, lon), timeout=10, addressdetails=True)
-        if not result:
-            return "Your location"
-        addr = result.raw.get("address", {})
-        street = addr.get("road") or addr.get("neighbourhood") or addr.get("suburb")
-        city = addr.get("city") or addr.get("town") or addr.get("village") or addr.get("county")
-        state = addr.get("state")
-        parts = [x for x in (street, city, state) if x]
-        return ", ".join(parts) if parts else result.address
+        return _reverse_cached(lat, lon)
+    except ServiceBusy:
+        raise
     except Exception:
-        return "Your location"
+        logger.warning("Reverse geocoding failed", exc_info=True)
+        return None
+
+
+@lru_cache(maxsize=512)
+def _reverse_cached(lat, lon):
+    _nominatim_wait()
+    result = _geolocator.reverse((lat, lon), timeout=10, addressdetails=True)
+    if not result:
+        return None
+    addr = result.raw.get("address", {})
+    street = addr.get("road") or addr.get("neighbourhood") or addr.get("suburb")
+    city = addr.get("city") or addr.get("town") or addr.get("village") or addr.get("county")
+    state = addr.get("state")
+    parts = [x for x in (street, city, state) if x]
+    return ", ".join(parts) if parts else result.address
 
 
 def _fmt_m(metres):
@@ -53,12 +94,14 @@ def _fmt_m(metres):
 
 def get_route(origin_coords, destination_name):
     """
-    origin_coords: (lat, lon), typically the user's browser geolocation fix.
+    origin_coords: (lat, lon). From the browser's location, or geocoded from typed text.
     destination_name: free-text place name, geocoded via Nominatim.
 
     Distances are returned in metres and durations in seconds (the units OSRM
-    uses). Converting to km, miles or minutes is left to the caller, so there is
-    one source of truth and one place where unit conversion happens.
+    uses). Converting to km, miles or minutes is left to the caller.
+
+    The result does not contain anything specific to one visitor (such as a
+    label for their start point), so the view can cache it and share it.
     """
     origin_lat, origin_lon = origin_coords
     if not (-90 <= origin_lat <= 90 and -180 <= origin_lon <= 180):
@@ -92,7 +135,7 @@ def get_route(origin_coords, destination_name):
     if len(snaps) == 2:
         if snaps[0] > SNAP_WARNING_M:
             warnings.append(
-                f"Your location is about {_fmt_m(snaps[0])} from the nearest road, "
+                f"The start is about {_fmt_m(snaps[0])} from the nearest road, "
                 "so the route starts from the nearest road."
             )
         if snaps[1] > SNAP_WARNING_M:
@@ -112,7 +155,6 @@ def get_route(origin_coords, destination_name):
 
     return {
         "coordinates": coordinates,
-        "origin_label": reverse_geocode(origin_lat, origin_lon),
         "destination_label": destination_name,
         "destination_matched": dest_address,
         "distance_m": round(distance_m, 1),

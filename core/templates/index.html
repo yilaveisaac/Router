@@ -19,6 +19,17 @@
     </div>
 
     <form id="route-form" novalidate>
+      <div id="origin-field" class="hidden mb-4">
+        <label for="origin-text" class="block text-sm font-medium text-ink mb-1">Starting point</label>
+        <input
+          type="text"
+          id="origin-text"
+          name="origin_text"
+          placeholder="Where are you starting from?"
+          autocomplete="off"
+          class="w-full rounded-xl border border-ink/20 px-4 py-3 text-ink placeholder-ink/40 focus:outline-none focus:ring-2 focus:ring-brass focus:border-transparent transition"
+        >
+      </div>
       <label for="destination" class="block text-sm font-medium text-ink mb-1">Destination</label>
       <input
         type="text"
@@ -37,6 +48,7 @@
       >
         <span id="submit-label">Waiting for your location…</span>
       </button>
+      <button type="button" id="origin-toggle" class="mt-3 text-sm text-ink/60 underline hover:text-ink">Enter a starting point instead</button>
     </form>
 
     <p id="form-error" class="hidden mt-3 text-sm text-red-600"></p>
@@ -50,7 +62,7 @@
         <span class="text-sm text-ink/70" id="route-from-to"></span>
         <button type="button" id="follow-btn" class="shrink-0 rounded-lg border border-ink/20 px-3 py-1.5 text-sm font-medium text-ink hover:bg-ink/5 transition">Follow me</button>
       </div>
-      <p id="route-matched" class="px-6 pb-3 text-xs text-ink/50 -mt-2"></p>
+      <p id="route-matched" class="px-6 pb-3 text-xs text-ink/50 -mt-2 whitespace-pre-line"></p>
       <div id="route-warning" class="hidden mx-6 mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800"></div>
 
       <div class="grid grid-cols-2 sm:grid-cols-4 divide-x divide-ink/10 border-t border-ink/10">
@@ -151,6 +163,13 @@ const form = document.getElementById('route-form');
 const formError = document.getElementById('form-error');
 const results = document.getElementById('results');
 
+const originField = document.getElementById('origin-field');
+const originText = document.getElementById('origin-text');
+const originToggle = document.getElementById('origin-toggle');
+const followBtn = document.getElementById('follow-btn');
+let manualOrigin = false;   // true when the user types a starting point instead of using GPS
+let detectedLabel = null;   // place name for the GPS position, shown to the user and sent with route requests
+
 const unitSelect = document.getElementById('unit-select');
 const fuelConsumption = document.getElementById('fuel-consumption');
 const fuelPrice = document.getElementById('fuel-price');
@@ -159,6 +178,27 @@ const fuelCurrency = document.getElementById('fuel-currency');
 function getCookie(name) {
   const match = document.cookie.match('(^|;)\\s*' + name + '\\s*=\\s*([^;]+)');
   return match ? match.pop() : '';
+}
+
+// The form is usable once we have a GPS fix OR the user chose to type a starting point.
+function updateSubmitState() {
+  const ready = manualOrigin || userCoords !== null;
+  submitBtn.disabled = !ready;
+  submitLabel.textContent = ready ? 'Get route' : 'Waiting for your location…';
+}
+
+function setManualOrigin(on) {
+  manualOrigin = on;
+  originField.classList.toggle('hidden', !on);
+  originToggle.textContent = on ? 'Use my current location instead' : 'Enter a starting point instead';
+  if (on) originText.focus();
+  updateSubmitState();
+}
+
+originToggle.addEventListener('click', () => setManualOrigin(!manualOrigin));
+
+function updateFollowVisibility() {
+  followBtn.classList.toggle('hidden', userCoords === null);
 }
 
 function setStatus(text, colorClass) {
@@ -222,16 +262,17 @@ function onPosition(pos) {
   if (firstFix) {
     firstFix = false;
     setStatus('Location found', 'bg-emerald-500');
-    submitBtn.disabled = false;
-    submitLabel.textContent = 'Get route';
+    updateSubmitState();
     showDetectedLocation(userCoords);
   }
+  updateFollowVisibility();
   updateLiveMarker();
 }
 
 function onPositionError() {
   if (firstFix) {
-    setStatus('Could not access your location. Allow location access and reload the page.', 'bg-red-500');
+    setStatus('Could not access your location. Enter a starting point instead.', 'bg-red-500');
+    setManualOrigin(true);
   }
 }
 
@@ -242,7 +283,8 @@ if ('geolocation' in navigator) {
     timeout: 20000,
   });
 } else {
-  setStatus('Your browser does not support location access.', 'bg-red-500');
+  setStatus('Your browser does not support location access. Enter a starting point instead.', 'bg-red-500');
+  setManualOrigin(true);
 }
 
 function updateLiveMarker() {
@@ -264,13 +306,12 @@ function updateLiveMarker() {
 
 function setFollowing(on) {
   following = on;
-  const btn = document.getElementById('follow-btn');
-  btn.textContent = on ? 'Following you' : 'Follow me';
-  btn.classList.toggle('bg-ink', on);
-  btn.classList.toggle('text-white', on);
+  followBtn.textContent = on ? 'Following you' : 'Follow me';
+  followBtn.classList.toggle('bg-ink', on);
+  followBtn.classList.toggle('text-white', on);
 }
 
-document.getElementById('follow-btn').addEventListener('click', async () => {
+followBtn.addEventListener('click', async () => {
   setFollowing(!following);
   if (following && userCoords) map.panTo([userCoords.lat, userCoords.lng]);
   try {
@@ -296,6 +337,7 @@ async function showDetectedLocation(coords) {
     });
     const data = await res.json();
     if (res.ok && data.label) {
+      detectedLabel = data.label;
       statusText.textContent = `Starting from ${data.label}`;
     }
   } catch (_) {
@@ -307,10 +349,28 @@ async function showDetectedLocation(coords) {
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   formError.classList.add('hidden');
-  if (!userCoords) return;
 
   const destination = document.getElementById('destination').value.trim();
   if (!destination) return;
+
+  let body;
+  if (manualOrigin) {
+    const origin = originText.value.trim();
+    if (!origin) {
+      formError.textContent = 'Enter a starting point, or switch back to your current location.';
+      formError.classList.remove('hidden');
+      return;
+    }
+    body = { origin_text: origin, destination: destination };
+  } else {
+    if (!userCoords) return;
+    body = {
+      origin_lat: userCoords.lat,
+      origin_lng: userCoords.lng,
+      origin_label: detectedLabel || undefined,   // dropped from the JSON when null
+      destination: destination,
+    };
+  }
 
   submitBtn.disabled = true;
   submitLabel.textContent = 'Finding route…';
@@ -322,11 +382,7 @@ form.addEventListener('submit', async (e) => {
         'Content-Type': 'application/json',
         'X-CSRFToken': getCookie('csrftoken'),
       },
-      body: JSON.stringify({
-        origin_lat: userCoords.lat,
-        origin_lng: userCoords.lng,
-        destination: destination,
-      }),
+      body: JSON.stringify(body),
     });
 
     const data = await response.json();
@@ -337,8 +393,7 @@ form.addEventListener('submit', async (e) => {
     formError.textContent = err.message;
     formError.classList.remove('hidden');
   } finally {
-    submitBtn.disabled = false;
-    submitLabel.textContent = 'Get route';
+    updateSubmitState();
   }
 });
 
@@ -365,8 +420,11 @@ function renderRoute(data) {
   updateLiveMarker();
 
   document.getElementById('route-from-to').textContent = `${data.origin_label} to ${data.destination_label}`;
-  document.getElementById('route-matched').textContent =
-    data.destination_matched ? `Destination matched to: ${data.destination_matched}` : '';
+  const matched = [];
+  if (data.origin_matched) matched.push(`Start matched to: ${data.origin_matched}`);
+  if (data.destination_matched) matched.push(`Destination matched to: ${data.destination_matched}`);
+  document.getElementById('route-matched').textContent = matched.join('\n');
+  updateFollowVisibility();
 
   const warn = document.getElementById('route-warning');
   if (data.warnings && data.warnings.length) {

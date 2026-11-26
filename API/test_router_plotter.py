@@ -29,7 +29,6 @@ def fake_osrm(distance=123456.7, duration=5400.0, snaps=(5.0, 8.0)):
 class GetRouteTests(TestCase):
     def setUp(self):
         self.geocode = patch.object(rp, "geocode", return_value=(3.9, 7.38, "Ibadan, Oyo, Nigeria")).start()
-        self.reverse = patch.object(rp, "reverse_geocode", return_value="Lagos").start()
         self.addCleanup(patch.stopall)
 
     @patch.object(rp.requests, "get")
@@ -79,3 +78,38 @@ class GetRouteTests(TestCase):
             rp.get_route((95.0, 3.4), "Ibadan")
         with self.assertRaises(ValueError):
             rp.get_route((6.5, 200.0), "Ibadan")
+
+
+class GeocodeCachingTests(TestCase):
+    def setUp(self):
+        rp._geocode_cached.cache_clear()
+        rp._reverse_cached.cache_clear()
+        patch.object(rp, "_nominatim_wait").start()          # no real waiting in tests
+        self.geolocator = patch.object(rp, "_geolocator").start()
+        self.addCleanup(patch.stopall)
+
+    def test_same_place_with_different_spacing_and_case_is_one_lookup(self):
+        self.geolocator.geocode.return_value = MagicMock(longitude=3.9, latitude=7.38, address="Ibadan")
+        rp.geocode("Ibadan")
+        rp.geocode("  ibadan ")
+        rp.geocode("IBADAN")
+        self.assertEqual(self.geolocator.geocode.call_count, 1)
+
+    def test_failed_geocode_is_not_cached(self):
+        self.geolocator.geocode.side_effect = [None, MagicMock(longitude=3.9, latitude=7.38, address="Ibadan")]
+        with self.assertRaises(ValueError):
+            rp.geocode("Ibadan")
+        self.assertEqual(rp.geocode("Ibadan")[2], "Ibadan")   # second try is a real lookup
+
+    def test_failed_reverse_geocode_returns_none_and_is_not_cached(self):
+        good = MagicMock()
+        good.raw = {"address": {"road": "Allen Avenue", "city": "Ikeja", "state": "Lagos"}}
+        good.address = "full address"
+        self.geolocator.reverse.side_effect = [RuntimeError("network down"), good]
+        self.assertIsNone(rp.reverse_geocode(6.6, 3.35))
+        self.assertEqual(rp.reverse_geocode(6.6, 3.35), "Allen Avenue, Ikeja, Lagos")
+
+    def test_busy_service_is_passed_through(self):
+        rp._nominatim_wait.side_effect = rp.ServiceBusy("busy")
+        with self.assertRaises(rp.ServiceBusy):
+            rp.reverse_geocode(6.6, 3.35)
